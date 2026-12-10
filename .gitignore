@@ -1,0 +1,7 @@
+.DS_Store
+
+# --- Overnight Autonomous Runner runtime state ---
+.overnight/.env
+.overnight/runs/
+.overnight/worktrees/
+.overnight/MORNING_REPORT.md

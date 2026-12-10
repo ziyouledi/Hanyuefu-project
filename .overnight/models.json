@@ -1,0 +1,178 @@
+{
+  "defaults": {
+    "step_timeout_sec": 1800,
+    "gate_commands": [],
+    "herdr_notify": true,
+    "rate_limit_patterns": [
+      "rate limit",
+      "rate_limit",
+      "429",
+      "usage limit",
+      "5-hour",
+      "5 hour",
+      "weekly limit",
+      "quota exceeded",
+      "out of quota",
+      "too many requests",
+      "limit reached",
+      "try again later",
+      "resets at",
+      "credit balance"
+    ],
+    "rate_limit_exit_codes": [
+      75,
+      429
+    ]
+  },
+  "pools": {
+    "claude_sub": {
+      "description": "Claude Subscription (Worker only - never Planner/Reviewer)"
+    },
+    "agy_sub": {
+      "description": "Antigravity shared quota pool (Hydrogen High + Neon Medium)"
+    },
+    "codex_sub": {
+      "description": "Codex Subscription (GPT-6.1-sol)"
+    },
+    "kiro_sub": {
+      "description": "Kiro CLI Subscription (GPT-6.1-sol)"
+    },
+    "deepseek_official": {
+      "description": "DeepSeek Official OpenAI-compatible API"
+    },
+    "soclaas": {
+      "description": "SoCLaaS quantized DeepSeek OpenAI-compatible API"
+    }
+  },
+  "models": {
+    "claude-opus-5.5-medium": {
+      "type": "cli",
+      "pool": "claude_sub",
+      "cmd": [
+        "claude",
+        "-p",
+        "{prompt}",
+        "--model",
+        "claude-opus-5-5",
+        "--effort",
+        "medium",
+        "--dangerously-skip-permissions"
+      ],
+      "readonly_cmd": null,
+      "note": "Adjust --model value if your local `claude` CLI uses a different alias"
+    },
+    "agy-gemini-4-hydrogen-high": {
+      "type": "cli",
+      "pool": "agy_sub",
+      "cmd": [
+        "agy",
+        "-p",
+        "{prompt}",
+        "--model",
+        "gemini-4-hydrogen",
+        "--effort",
+        "high",
+        "--mode",
+        "auto",
+        "--dangerously-skip-permissions"
+      ],
+      "note": "Run `agy models` in your terminal to confirm the exact model slug"
+    },
+    "agy-gemini-4-neon-medium": {
+      "type": "cli",
+      "pool": "agy_sub",
+      "cmd": [
+        "agy",
+        "-p",
+        "{prompt}",
+        "--model",
+        "gemini-4-neon",
+        "--effort",
+        "medium",
+        "--mode",
+        "plan",
+        "--dangerously-skip-permissions"
+      ],
+      "note": "Shared agy_sub pool with Hydrogen; run `agy models` to confirm exact slug"
+    },
+    "codex-gpt-6.1-sol": {
+      "type": "cli",
+      "pool": "codex_sub",
+      "cmd": [
+        "codex",
+        "exec",
+        "-m",
+        "gpt-6.1-sol",
+        "--sandbox",
+        "read-only",
+        "{prompt}"
+      ],
+      "note": "Locked to sol (never terra). Adjust flags if your codex CLI differs"
+    },
+    "kiro-gpt-6.1-sol": {
+      "type": "cli",
+      "pool": "kiro_sub",
+      "enabled": true,
+      "cmd": [
+        "kiro-cli",
+        "chat",
+        "--no-interactive",
+        "--trust-tools=fs_read",
+        "--model",
+        "gpt-6.1-sol",
+        "{prompt}"
+      ],
+      "note": "Set enabled=false if Kiro CLI headless auth/model is inconvenient; will skip to DeepSeek"
+    },
+    "deepseek-official-worker": {
+      "type": "openai_api",
+      "pool": "deepseek_official",
+      "base_url_env": "DEEPSEEK_BASE_URL",
+      "default_base_url": "https://api.deepseek.com/v1",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "model": "deepseek-4.1-flash",
+      "reasoning_effort": "medium",
+      "max_tool_rounds": 30
+    },
+    "deepseek-official-review": {
+      "type": "openai_api",
+      "pool": "deepseek_official",
+      "base_url_env": "DEEPSEEK_BASE_URL",
+      "default_base_url": "https://api.deepseek.com/v1",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "model": "deepseek-4.1-flash",
+      "reasoning_effort": "high",
+      "max_tool_rounds": 1
+    },
+    "soclaas-deepseek-worker": {
+      "type": "openai_api",
+      "pool": "soclaas",
+      "base_url_env": "SOCLAAS_BASE_URL",
+      "default_base_url": "",
+      "api_key_env": "SOCLAAS_API_KEY",
+      "model": "deepseek-4.1-flash",
+      "reasoning_effort": "medium",
+      "max_tool_rounds": 30
+    }
+  },
+  "chains": {
+    "worker": [
+      "claude-opus-5.5-medium",
+      "agy-gemini-4-hydrogen-high",
+      "deepseek-official-worker",
+      "soclaas-deepseek-worker"
+    ],
+    "planner": [
+      "agy-gemini-4-neon-medium",
+      "codex-gpt-6.1-sol",
+      "kiro-gpt-6.1-sol",
+      "deepseek-official-review"
+    ],
+    "reviewer": [
+      "agy-gemini-4-neon-medium",
+      "codex-gpt-6.1-sol",
+      "kiro-gpt-6.1-sol",
+      "deepseek-official-review"
+    ]
+  }
+}
