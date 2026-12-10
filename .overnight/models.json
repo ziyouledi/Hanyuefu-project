@@ -1,5 +1,6 @@
 {
   "defaults": {
+    "run_budget": "6h",
     "step_timeout_sec": 1800,
     "gate_commands": [],
     "herdr_notify": true,

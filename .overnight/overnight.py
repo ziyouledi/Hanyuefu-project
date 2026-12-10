@@ -88,18 +88,6 @@ def parse_duration_min(text: str) -> int:
     return int(m.group(1) or 0) * 60 + int(m.group(2) or 0)
 
 
-def parse_deadline(text: str, now: dt.datetime) -> dt.datetime:
-    """Parse 'HH:MM' into its next occurrence after `now` (e.g. 07:00 tomorrow morning)."""
-    try:
-        t = dt.datetime.strptime(text.strip(), "%H:%M").time()
-    except ValueError as exc:
-        raise ValueError(f"Invalid --until '{text}' (use HH:MM, e.g. 07:00)") from exc
-    deadline = dt.datetime.combine(now.date(), t)
-    if deadline <= now:
-        deadline += dt.timedelta(days=1)
-    return deadline
-
-
 def fmt_min(minutes: float) -> str:
     minutes = int(round(minutes))
     return f"{minutes // 60}h{minutes % 60:02d}m"
@@ -112,7 +100,7 @@ def parse_tasks(path: Path) -> list[TaskItem]:
       ## [ ] task-slug: Short Title
       Description lines...
       Gate: pytest -q   (optional, repeatable)
-      Estimate: 45m     (optional; used for the --until time budget)
+      Estimate: 45m     (optional; counted against the run's time budget)
     """
     if not path.exists():
         return []
@@ -569,22 +557,19 @@ def doctor(config: dict[str, Any]) -> int:
     return 0 if ok else 1
 
 
-def print_budget(tasks: list[TaskItem], deadline: dt.datetime | None) -> None:
-    """Compare summed task estimates against the time window, so under-filled nights are caught before launch."""
+def print_budget(tasks: list[TaskItem], budget_min: int) -> None:
+    """Compare summed task estimates against the run budget, so an under-filled queue is caught before launch."""
     total = sum(t.estimate_min or 0 for t in tasks)
     missing = [t.task_id for t in tasks if t.estimate_min is None]
     print(f"\nEstimated total: {fmt_min(total)}")
     if missing:
         print(f"  WARNING: no Estimate for: {', '.join(missing)}")
-    if deadline is None:
-        print("  (no --until given; runner will stop when the queue is empty)")
-        return
-    window = (deadline - dt.datetime.now()).total_seconds() / 60
-    print(f"Time window until {deadline:%Y-%m-%d %H:%M}: {fmt_min(window)}")
+    window = budget_min
+    print(f"Run budget: {fmt_min(window)}")
     if total < 0.8 * window:
-        print(f"  WARNING: queue fills only {total / window:.0%} of the window; add more tasks (backlog) or the run ends early.")
+        print(f"  WARNING: queue fills only {total / window:.0%} of the budget; add more tasks or the run ends early.")
     elif total > window:
-        print("  NOTE: queue exceeds the window; lower tasks will be left for next time (fine for backlog).")
+        print("  NOTE: queue exceeds the budget; lower tasks will be left for next time (fine for backlog).")
 
 
 def append_report(section: str) -> None:
@@ -757,8 +742,9 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="Parse TASKS.md and show execution plan only")
     parser.add_argument("--task", help="Run only a single task_id from TASKS.md")
     parser.add_argument(
-        "--until",
-        help="Deadline HH:MM (next occurrence, e.g. 07:00). No new task starts if it cannot finish by then.",
+        "--budget",
+        help="Run time budget counted from launch, e.g. 6h (default: defaults.run_budget in models.json). "
+        "A task is not started if its Estimate exceeds the time left.",
     )
     args = parser.parse_args()
 
@@ -770,7 +756,7 @@ def main() -> int:
 
     try:
         tasks = parse_tasks(TASKS_PATH)
-        deadline = parse_deadline(args.until, dt.datetime.now()) if args.until else None
+        budget_min = parse_duration_min(args.budget or config.get("defaults", {}).get("run_budget", "6h"))
     except ValueError as exc:
         print(f"ERROR: {exc}")
         return 2
@@ -787,7 +773,7 @@ def main() -> int:
             gates = t.gate_commands or config.get("defaults", {}).get("gate_commands", [])
             est = fmt_min(t.estimate_min) if t.estimate_min is not None else "NO ESTIMATE"
             print(f"  - {t.task_id}: {t.title} [{est}] (gates: {gates or 'none'})")
-        print_budget(tasks, deadline)
+        print_budget(tasks, budget_min)
         print("\nChains:")
         for role, chain in config.get("chains", {}).items():
             print(f"  {role:10s}: {' -> '.join(chain)}")
@@ -799,24 +785,21 @@ def main() -> int:
     router = ModelRouter(config, log_file=run_dir / "runner.log")
     default_gates = config.get("defaults", {}).get("gate_commands", [])
 
-    until_note = f", until {deadline:%Y-%m-%d %H:%M}" if deadline else ""
-    append_report(f"---\n### Run `{run_tag}` ({len(tasks)} tasks{until_note})\n")
+    run_start = time.time()
+    append_report(f"---\n### Run `{run_tag}` ({len(tasks)} tasks, budget {fmt_min(budget_min)})\n")
     statuses: list[str] = []
     skipped: list[str] = []
 
     for task in tasks:
-        if deadline is not None:
-            remaining_min = (deadline - dt.datetime.now()).total_seconds() / 60
-            if remaining_min <= 0:
-                router.log(f"  -- deadline reached; not starting {task.task_id}")
-                skipped.append(f"{task.task_id} (deadline reached)")
-                continue
-            if task.estimate_min is not None and task.estimate_min > remaining_min:
-                router.log(
-                    f"  -- skip {task.task_id}: estimate {fmt_min(task.estimate_min)} > remaining {fmt_min(remaining_min)}"
-                )
-                skipped.append(f"{task.task_id} (needs {fmt_min(task.estimate_min)}, only {fmt_min(remaining_min)} left)")
-                continue
+        remaining_min = budget_min - (time.time() - run_start) / 60
+        if remaining_min <= 0:
+            router.log(f"  -- budget used up; not starting {task.task_id}")
+            skipped.append(f"{task.task_id} (budget used up)")
+            continue
+        if task.estimate_min is not None and task.estimate_min > remaining_min:
+            router.log(f"  -- skip {task.task_id}: estimate {fmt_min(task.estimate_min)} > remaining {fmt_min(remaining_min)}")
+            skipped.append(f"{task.task_id} (needs {fmt_min(task.estimate_min)}, only {fmt_min(remaining_min)} left)")
+            continue
         started = time.time()
         try:
             status, summary = run_task(task, router, run_tag, run_dir, default_gates)
