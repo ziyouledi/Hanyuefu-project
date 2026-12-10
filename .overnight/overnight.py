@@ -52,6 +52,7 @@ class TaskItem:
     body: str
     gate_commands: list[str] = field(default_factory=list)
     estimate_min: int | None = None
+    depends_on: str | None = None  # a pending task earlier in TASKS.md; this task starts from its branch
 
 
 @dataclass
@@ -95,12 +96,18 @@ def fmt_min(minutes: float) -> str:
 
 def parse_tasks(path: Path) -> list[TaskItem]:
     """
-    Parse unchecked tasks from TASKS.md.
+    Parse unchecked tasks from TASKS.md, in file order (= priority order).
     Format:
       ## [ ] task-slug: Short Title
       Description lines...
       Gate: pytest -q   (optional, repeatable)
-      Estimate: 45m     (optional; counted against the run's time budget)
+      Estimate: 45m     (required for full runs; counted against the run's time budget)
+      Depends: other-task-id   (optional, at most one)
+    Dependency rules (violations raise ValueError so they surface in --dry-run):
+      - a `[x]` dependency is treated as done and already merged into the base branch;
+      - a `[ ]` dependency must appear EARLIER in the file; this task then starts from its branch
+        and only runs if that dependency ends READY_TO_MERGE in the same run;
+      - depending on a `[~]` (skipped) or unknown task is an error.
     """
     if not path.exists():
         return []
@@ -108,12 +115,16 @@ def parse_tasks(path: Path) -> list[TaskItem]:
     pattern = re.compile(r"^##\s+\[([ xX~])\]\s+([a-zA-Z0-9._-]+)\s*:\s*(.+)$", re.MULTILINE)
     matches = list(pattern.finditer(text))
     tasks: list[TaskItem] = []
+    all_status: dict[str, str] = {}  # task_id -> ' ', 'x' or '~', for every task seen so far
 
     for idx, m in enumerate(matches):
-        status_char = m.group(1).strip()
-        if status_char != "":
-            continue  # Skip [x], [X], [~]
+        status_char = m.group(1).strip().lower() or " "
         task_id = m.group(2).strip()
+        if task_id in all_status:
+            raise ValueError(f"Duplicate task id '{task_id}'")
+        all_status[task_id] = status_char
+        if status_char != " ":
+            continue  # Skip [x], [X], [~]
         title = m.group(3).strip()
         start = m.end()
         end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
@@ -122,11 +133,20 @@ def parse_tasks(path: Path) -> list[TaskItem]:
         gate_cmds: list[str] = []
         body_lines: list[str] = []
         estimate: int | None = None
+        depends_on: str | None = None
         for line in raw_body.splitlines():
             gm = re.match(r"^\s*Gate\s*:\s*(.+)$", line, re.IGNORECASE)
             em = re.match(r"^\s*Estimate\s*:\s*(.+)$", line, re.IGNORECASE)
+            dm = re.match(r"^\s*Depends\s*:\s*(.+)$", line, re.IGNORECASE)
             if gm:
                 gate_cmds.append(gm.group(1).strip())
+            elif dm:
+                deps = [d for d in re.split(r"[,\s]+", dm.group(1).strip()) if d]
+                if len(deps) != 1 or depends_on is not None:
+                    raise ValueError(
+                        f"Task '{task_id}': at most one dependency is supported; chain tasks instead (A -> B -> C)"
+                    )
+                depends_on = deps[0]
             elif em:
                 try:
                     estimate = parse_duration_min(em.group(1))
@@ -141,8 +161,25 @@ def parse_tasks(path: Path) -> list[TaskItem]:
                 body="\n".join(body_lines).strip(),
                 gate_commands=gate_cmds,
                 estimate_min=estimate,
+                depends_on=depends_on,
             )
         )
+
+    # Validate dependencies now that every task header is known.
+    for t in tasks:
+        dep = t.depends_on
+        if dep is None:
+            continue
+        if dep not in all_status:
+            raise ValueError(f"Task '{t.task_id}' depends on unknown task '{dep}'")
+        if all_status[dep] == "~":
+            raise ValueError(f"Task '{t.task_id}' depends on skipped [~] task '{dep}'")
+        if all_status[dep] == "x":
+            t.depends_on = None  # done and merged into base: nothing to wait for
+            continue
+        order = list(all_status)
+        if order.index(dep) > order.index(t.task_id):
+            raise ValueError(f"Task '{t.task_id}' depends on '{dep}', which must be listed before it")
     return tasks
 
 
@@ -162,13 +199,18 @@ def run_shell(cmd: list[str] | str, cwd: Path, timeout: int, shell: bool = False
     )
 
 
-def ensure_worktree(task_id: str, run_tag: str) -> tuple[Path, str]:
+def task_branch(task_id: str, run_tag: str) -> str:
+    return f"overnight/{run_tag}-{task_id}"
+
+
+def ensure_worktree(task_id: str, run_tag: str, base: str | None = None) -> tuple[Path, str]:
     WORKTREES_DIR.mkdir(parents=True, exist_ok=True)
-    branch = f"overnight/{run_tag}-{task_id}"
+    branch = task_branch(task_id, run_tag)
     wt_path = WORKTREES_DIR / f"{run_tag}-{task_id}"
     if wt_path.exists():
         shutil.rmtree(wt_path)
-    res = run_shell(["git", "worktree", "add", "-b", branch, str(wt_path)], cwd=REPO_DIR, timeout=60)
+    cmd = ["git", "worktree", "add", "-b", branch, str(wt_path)] + ([base] if base else [])
+    res = run_shell(cmd, cwd=REPO_DIR, timeout=60)
     if res.returncode != 0:
         raise RuntimeError(f"git worktree add failed: {res.stderr.strip()}")
     return wt_path, branch
@@ -557,19 +599,48 @@ def doctor(config: dict[str, Any]) -> int:
     return 0 if ok else 1
 
 
-def print_budget(tasks: list[TaskItem], budget_min: int) -> None:
-    """Compare summed task estimates against the run budget, so an under-filled queue is caught before launch."""
+def check_budget(tasks: list[TaskItem], min_budget: int, max_budget: int) -> list[str]:
+    """Print the queue's estimated total against the [min, max] run window; return blocking errors."""
+    errors: list[str] = []
     total = sum(t.estimate_min or 0 for t in tasks)
     missing = [t.task_id for t in tasks if t.estimate_min is None]
-    print(f"\nEstimated total: {fmt_min(total)}")
+    print(f"Estimated total: {fmt_min(total)}  (allowed run window: {fmt_min(min_budget)} - {fmt_min(max_budget)})")
     if missing:
-        print(f"  WARNING: no Estimate for: {', '.join(missing)}")
-    window = budget_min
-    print(f"Run budget: {fmt_min(window)}")
-    if total < 0.8 * window:
-        print(f"  WARNING: queue fills only {total / window:.0%} of the budget; add more tasks or the run ends early.")
-    elif total > window:
-        print("  NOTE: queue exceeds the budget; lower tasks will be left for next time (fine for backlog).")
+        errors.append(f"missing Estimate for: {', '.join(missing)}")
+    if total < min_budget:
+        errors.append(f"queue is only {fmt_min(total)}; add tasks until the total is at least {fmt_min(min_budget)}")
+    if total > max_budget:
+        print(f"  NOTE: queue exceeds {fmt_min(max_budget)}; lowest-priority tasks will be left for next time.")
+    for e in errors:
+        print(f"  ERROR: {e}")
+    return errors
+
+
+def render_summary(rows: list[dict[str, Any]], run_minutes: float) -> str:
+    """Per-run table of estimate vs actual, used to calibrate future estimates."""
+    lines = [
+        "## Run Summary (estimate vs actual)",
+        "| Task | Depends | Status | Estimate | Actual | Actual/Est |",
+        "|---|---|---|---|---|---|",
+    ]
+    est_sum = act_sum = 0.0
+    for r in rows:
+        est, act = r["estimate"], r["actual"]
+        ratio = f"{act / est:.2f}" if (est and act is not None) else "-"
+        if est and act is not None:
+            est_sum += est
+            act_sum += act
+        lines.append(
+            f"| {r['task_id']} | {r['depends'] or '-'} | {r['status']} | "
+            f"{fmt_min(est) if est is not None else '-'} | {fmt_min(act) if act is not None else '-'} | {ratio} |"
+        )
+    ratio_all = f"{act_sum / est_sum:.2f}" if est_sum else "-"
+    lines.append(
+        f"\n- **Run wall-clock**: {fmt_min(run_minutes)}; tasks that ran took {fmt_min(act_sum)} "
+        f"vs {fmt_min(est_sum)} estimated (overall Actual/Est = {ratio_all})."
+    )
+    lines.append("- Tasks not run stay `[ ]` in TASKS.md.")
+    return "\n".join(lines)
 
 
 def append_report(section: str) -> None:
@@ -593,8 +664,9 @@ def run_task(
     fallbacks: list[str] = []
 
     router.log(f"\n========== TASK {task.task_id}: {task.title} ==========")
-    wt_path, branch = ensure_worktree(task.task_id, run_tag)
-    router.log(f"Created worktree: {wt_path} (branch: {branch})")
+    base = task_branch(task.depends_on, run_tag) if task.depends_on else None
+    wt_path, branch = ensure_worktree(task.task_id, run_tag, base)
+    router.log(f"Created worktree: {wt_path} (branch: {branch}, base: {base or 'HEAD'})")
 
     # 1. Planner
     planner_prompt = load_prompt(
@@ -741,11 +813,6 @@ def main() -> int:
     parser.add_argument("--doctor", action="store_true", help="Check CLIs, env vars, and chains without running")
     parser.add_argument("--dry-run", action="store_true", help="Parse TASKS.md and show execution plan only")
     parser.add_argument("--task", help="Run only a single task_id from TASKS.md")
-    parser.add_argument(
-        "--budget",
-        help="Run time budget counted from launch, e.g. 6h (default: defaults.run_budget in models.json). "
-        "A task is not started if its Estimate exceeds the time left.",
-    )
     args = parser.parse_args()
 
     load_dotenv(ENV_PATH)
@@ -756,12 +823,17 @@ def main() -> int:
 
     try:
         tasks = parse_tasks(TASKS_PATH)
-        budget_min = parse_duration_min(args.budget or config.get("defaults", {}).get("run_budget", "6h"))
+        defaults = config.get("defaults", {})
+        min_budget = parse_duration_min(defaults.get("run_budget_min", "4h"))
+        max_budget = parse_duration_min(defaults.get("run_budget_max", "8h"))
     except ValueError as exc:
         print(f"ERROR: {exc}")
         return 2
     if args.task:
         tasks = [t for t in tasks if t.task_id == args.task]
+        if tasks and tasks[0].depends_on:
+            print(f"ERROR: '{args.task}' depends on pending task '{tasks[0].depends_on}'; run the full queue instead.")
+            return 2
 
     if not tasks:
         print(f"No unchecked [ ] tasks found in {TASKS_PATH}.")
@@ -772,12 +844,19 @@ def main() -> int:
         for t in tasks:
             gates = t.gate_commands or config.get("defaults", {}).get("gate_commands", [])
             est = fmt_min(t.estimate_min) if t.estimate_min is not None else "NO ESTIMATE"
-            print(f"  - {t.task_id}: {t.title} [{est}] (gates: {gates or 'none'})")
-        print_budget(tasks, budget_min)
+            dep = f" (after {t.depends_on})" if t.depends_on else ""
+            print(f"  - {t.task_id}{dep}: {t.title} [{est}] (gates: {gates or 'none'})")
+        print()
+        budget_errors = check_budget(tasks, min_budget, max_budget) if not args.task else []
         print("\nChains:")
         for role, chain in config.get("chains", {}).items():
             print(f"  {role:10s}: {' -> '.join(chain)}")
-        return 0
+        return 1 if budget_errors else 0
+
+    # A single --task run is a manual retry, so the minimum-length rule does not apply to it.
+    if not args.task and check_budget(tasks, min_budget, max_budget):
+        print("Refusing to start: fix TASKS.md (see errors above), then re-run --dry-run.")
+        return 1
 
     run_tag = dt.datetime.now().strftime("%Y%m%d-%H%M")
     run_dir = RUNS_DIR / run_tag
@@ -786,41 +865,46 @@ def main() -> int:
     default_gates = config.get("defaults", {}).get("gate_commands", [])
 
     run_start = time.time()
-    append_report(f"---\n### Run `{run_tag}` ({len(tasks)} tasks, budget {fmt_min(budget_min)})\n")
-    statuses: list[str] = []
-    skipped: list[str] = []
+    append_report(
+        f"---\n### Run `{run_tag}` ({len(tasks)} tasks, max {fmt_min(max_budget)})\n"
+    )
+    results: dict[str, str] = {}
+    rows: list[dict[str, Any]] = []
 
     for task in tasks:
-        remaining_min = budget_min - (time.time() - run_start) / 60
-        if remaining_min <= 0:
-            router.log(f"  -- budget used up; not starting {task.task_id}")
-            skipped.append(f"{task.task_id} (budget used up)")
+        row: dict[str, Any] = {
+            "task_id": task.task_id, "depends": task.depends_on, "estimate": task.estimate_min, "actual": None,
+        }
+        rows.append(row)
+        remaining_min = max_budget - (time.time() - run_start) / 60
+        dep_status = results.get(task.depends_on) if task.depends_on else None
+        if task.depends_on and dep_status != "READY_TO_MERGE":
+            row["status"] = f"BLOCKED ({task.depends_on}: {dep_status or 'not run'})"
+        elif remaining_min <= 0 or (task.estimate_min is not None and task.estimate_min > remaining_min):
+            row["status"] = f"SKIPPED_BUDGET ({fmt_min(max(remaining_min, 0))} left)"
+        if "status" in row:
+            results[task.task_id] = row["status"].split()[0]
+            router.log(f"  -- not starting {task.task_id}: {row['status']}")
             continue
-        if task.estimate_min is not None and task.estimate_min > remaining_min:
-            router.log(f"  -- skip {task.task_id}: estimate {fmt_min(task.estimate_min)} > remaining {fmt_min(remaining_min)}")
-            skipped.append(f"{task.task_id} (needs {fmt_min(task.estimate_min)}, only {fmt_min(remaining_min)} left)")
-            continue
+
         started = time.time()
         try:
             status, summary = run_task(task, router, run_tag, run_dir, default_gates)
-            statuses.append(f"{task.task_id}={status}")
-            est = fmt_min(task.estimate_min) if task.estimate_min is not None else "n/a"
-            append_report(summary + f"- **Time**: actual {fmt_min((time.time() - started) / 60)}, estimate {est}\n")
+            append_report(summary)
         except Exception as exc:
             router.log(f"  !! TASK {task.task_id} ABORTED: {exc}")
-            statuses.append(f"{task.task_id}=ERROR")
+            status = "ERROR"
             append_report(
                 f"## {task.task_id}: {task.title}\n"
                 f"- **Status**: `ERROR / QUOTA_EXHAUSTED`\n"
                 f"- **Reason**: `{exc}`\n"
             )
+        results[task.task_id] = status
+        row["status"] = status
+        row["actual"] = (time.time() - started) / 60
 
-    if skipped:
-        append_report(
-            "## Not started (still `[ ]` in TASKS.md, will run next time)\n"
-            + "\n".join(f"- {s}" for s in skipped)
-        )
-        statuses.append(f"{len(skipped)} not started")
+    append_report(render_summary(rows, (time.time() - run_start) / 60))
+    statuses = [f"{r['task_id']}={r['status'].split()[0]}" for r in rows]
 
     if config.get("defaults", {}).get("herdr_notify", True):
         send_herdr_notification("Overnight Run Complete", ", ".join(statuses))
