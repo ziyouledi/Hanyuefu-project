@@ -1,6 +1,8 @@
 # Overnight Tasks Queue
 # 规则：
-# - 只会执行 `[ ]` 标记的任务；改完或想跳过的改成 `[x]` 或 `[~]`
+# - 只会执行 `[ ]` 标记的任务；合并进主分支后改成 `[x]`，想跳过的改成 `[~]`
+# - 跑完（READY_TO_MERGE）但还没合并的改成 `[r]`：不会重跑；依赖它的任务从它最近一次的分支开始
+# - 补跑少量任务：`python3 .overnight/overnight.py --task a --task b`（不受 4h 下限限制）
 # - 每个任务可以写 0 或多行 `Gate: <command>` 作为硬门禁（不写则用 models.json 里的 defaults.gate_commands）
 # - 每个任务必须写一行 `Estimate: 45m`（或 2h / 1h30m）；预估总和须 ≥ 4h 才能启动，运行最长 8h，放不下的任务留到下次
 # - 文件顺序 = 优先级；可选 `Depends: <task-id>`（只能一个，且必须写在本任务之前），依赖没成功则本任务跳过
@@ -37,7 +39,7 @@ Gate: test -s docs/jiangnan_historical_notes.md && test -s docs/phase1_experimen
 3. 严禁虚构未实测的跑分数字；未在本机实测的内存/耗时须明确标注为估算或文献/官方参数。
 Gate: test -s docs/chinese_vocal_feasibility.md
 
-## [ ] evidence-xianghe: 相和系统证据库 + 《江南》《陌上桑》《西门行》约束文件
+## [r] evidence-xianghe: 相和系统证据库 + 《江南》《陌上桑》《西门行》约束文件
 背景：先读 `docs/PRD.md`（分层复原 L1–L6、证据分级、硬/软约束）。本任务建立证据库与约束文件的格式，后续任务都依赖它。
 1. 用 `uv` 在仓库根目录初始化 Python 项目（`pyproject.toml`，Python ≥ 3.11，运行时只用标准库，dev 依赖仅 `pytest`），包目录 `hanyuefu/`。
 2. `hanyuefu/evidence.py`：定义并校验两类 JSON 文件，提供 CLI `python -m hanyuefu.evidence check`（校验 `evidence/**/*.json` 与 `constraints/*.json`，有任何错误则非零退出并逐条打印原因）。
@@ -53,7 +55,7 @@ Gate: uv run pytest -q
 Gate: uv run python -m hanyuefu.evidence check
 Gate: test -s constraints/jiangnan.json && test -s constraints/moshangsang.json && test -s constraints/ximenxing.json
 
-## [ ] vocal-svs-spike: 中文歌声合成本机实测（乐谱驱动，M4 16GB）
+## [r] vocal-svs-spike: 中文歌声合成本机实测（乐谱驱动，M4 16GB）
 目标：验证“由乐谱（歌词 + 音高 + 时值）驱动的普通话演唱”能否在本机跑通，回答 PRD 的 S2。
 1. 先读上一轮调研：`git show overnight/20261207-1954-phase1-chinese-vocal-feasibility:docs/chinese_vocal_feasibility.md`。从中选一个**开源、免费、无需登录授权即可下载权重**、支持乐谱输入的歌声合成方案（如 DiffSinger 系、OpenUtau 引擎，或调研文中更合适者）；若首选失败，换一个并记录失败原因。
 2. 所有代码与依赖放在 `spikes/vocal/`，使用独立虚拟环境 `spikes/vocal/.venv`（已被 gitignore），**不要修改根目录 `pyproject.toml`**。权重下载到 `spikes/vocal/` 下被忽略的目录或系统缓存，不要提交进 git。
@@ -65,7 +67,7 @@ Estimate: 1h
 Gate: test -s spikes/vocal/REPORT.md
 Gate: test -s outputs/spikes/vocal/jiangnan_line1.wav
 
-## [ ] melody-baseline: 约束内旋律拟构最简基线（《江南》，乐谱 + 瑟渲染）
+## [r] melody-baseline: 约束内旋律拟构最简基线（《江南》，乐谱 + 瑟渲染）
 Depends: evidence-xianghe
 目标：回答 PRD 的 S3——最简单的约束生成方法能否在给定约束内产出可听、与歌词对位的旋律。先读 `docs/PRD.md` 和 `constraints/jiangnan.json`。
 1. `hanyuefu/melody.py`：读取约束文件，按规则/约束搜索（不训练模型）生成 N 个旋律候选（固定 seed 可复现）；歌词按字对位（一字一音或一字多音须有规则），曲式段落与表演形式（如一唱众和的段落交替）遵循约束文件。
@@ -79,7 +81,7 @@ Gate: uv run pytest -q
 Gate: uv run python -m hanyuefu.melody --poem jiangnan --n 3 --out outputs/melody/jiangnan
 Gate: test $(ls outputs/melody/jiangnan/*.musicxml | wc -l) -eq 3 && test $(ls outputs/melody/jiangnan/*.wav | wc -l) -eq 3
 
-## [ ] se-mawangdui-tuning: 马王堆一号汉墓二十五弦瑟定弦考证 + 瑟模型定弦升级
+## [r] se-mawangdui-tuning: 马王堆一号汉墓二十五弦瑟定弦考证 + 瑟模型定弦升级
 1. 检索一手与学术来源：考古报告《长沙马王堆一号汉墓》（文物出版社，1973）中瑟的记录（弦数、尾岳分组、柱位、弦长）；Mok (1978) 关于该瑟定弦的研究（补全完整出处）；中文学界关于“内九、中七、外九”柱位与五声定弦推算的论文。写入 `docs/research/mawangdui_se_tuning.md`：每个数据点注明出处与原文；区分“报告实测数据”“学者推算”“我们的推断”；查不到原文的标“待核实”。**严禁编造数据或引用。**
 2. 修改 `spikes/se_physical_model/se_pluck.py`：新增可配置的定弦布局（内九/中七/外九三组，内外两组同音），按考证结果设定音高（无法确定处保留占位并在代码注释中说明），新增预设 `v3_mawangdui`；**保留现有 `v1_et12`、`v2_no_sympathetic`、`v2_full` 预设与其输出不变**。同音弦组会增强共鸣弦效果，耦合系数如需调整须在文档说明理由。
 3. 继续只依赖 numpy/scipy；运行脚本生成 `outputs/spikes/se/v3_mawangdui_{scale,phrase,single}.wav`。
@@ -120,7 +122,7 @@ Estimate: 30m
 Gate: python3 spikes/modal_bells/modal.py --out outputs/spikes/bells && ls outputs/spikes/bells/*.wav
 Gate: test -s spikes/modal_bells/REPORT.md
 
-## [ ] ctis-dataset-check: 核查 CCMusic CTIS 数据集的乐器覆盖与许可
+## [r] ctis-dataset-check: 核查 CCMusic CTIS 数据集的乐器覆盖与许可
 目标：回答 PRD 的 S5。数据集：Hugging Face `ccmusic-database/CTIS`（另可看 Zenodo 记录与 CCMusic 论文 arXiv 2503.18802）。
 1. 只获取元数据、数据集卡片和文件/乐器清单（Hugging Face API 或页面）；**不要下载完整音频**（如需试听，最多取 3 个小样本，总计 < 200MB，放在被忽略的 `outputs/` 下）。
 2. 查找是否包含：瑟、竽、笙、筑、编磬、编钟、排箫、笳、节/拍板，以及任何“复原/仿古”乐器；记录每种是否存在、样本数量、录音形式（单音还是乐曲片段）。

@@ -53,6 +53,7 @@ class TaskItem:
     gate_commands: list[str] = field(default_factory=list)
     estimate_min: int | None = None
     depends_on: str | None = None  # a pending task earlier in TASKS.md; this task starts from its branch
+    base_branch: str | None = None  # branch of an [r] dependency from an earlier run (not merged yet)
 
 
 @dataclass
@@ -105,6 +106,8 @@ def parse_tasks(path: Path) -> list[TaskItem]:
       Depends: other-task-id   (optional, at most one)
     Dependency rules (violations raise ValueError so they surface in --dry-run):
       - a `[x]` dependency is treated as done and already merged into the base branch;
+      - an `[r]` dependency (READY_TO_MERGE in an earlier run, not merged yet) is not re-run;
+        this task starts from that task's most recent `overnight/<run_tag>-<id>` branch;
       - a `[ ]` dependency must appear EARLIER in the file; this task then starts from its branch
         and only runs if that dependency ends READY_TO_MERGE in the same run;
       - depending on a `[~]` (skipped) or unknown task is an error.
@@ -112,10 +115,10 @@ def parse_tasks(path: Path) -> list[TaskItem]:
     if not path.exists():
         return []
     text = path.read_text(encoding="utf-8")
-    pattern = re.compile(r"^##\s+\[([ xX~])\]\s+([a-zA-Z0-9._-]+)\s*:\s*(.+)$", re.MULTILINE)
+    pattern = re.compile(r"^##\s+\[([ xX~rR])\]\s+([a-zA-Z0-9._-]+)\s*:\s*(.+)$", re.MULTILINE)
     matches = list(pattern.finditer(text))
     tasks: list[TaskItem] = []
-    all_status: dict[str, str] = {}  # task_id -> ' ', 'x' or '~', for every task seen so far
+    all_status: dict[str, str] = {}  # task_id -> ' ', 'x', 'r' or '~', for every task seen so far
 
     for idx, m in enumerate(matches):
         status_char = m.group(1).strip().lower() or " "
@@ -124,7 +127,7 @@ def parse_tasks(path: Path) -> list[TaskItem]:
             raise ValueError(f"Duplicate task id '{task_id}'")
         all_status[task_id] = status_char
         if status_char != " ":
-            continue  # Skip [x], [X], [~]
+            continue  # Skip [x], [r], [~]
         title = m.group(3).strip()
         start = m.end()
         end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
@@ -177,6 +180,12 @@ def parse_tasks(path: Path) -> list[TaskItem]:
         if all_status[dep] == "x":
             t.depends_on = None  # done and merged into base: nothing to wait for
             continue
+        if all_status[dep] == "r":
+            t.depends_on = None
+            t.base_branch = latest_task_branch(dep)
+            if not t.base_branch:
+                raise ValueError(f"Task '{t.task_id}' depends on [r] task '{dep}', but no overnight/*-{dep} branch exists")
+            continue
         order = list(all_status)
         if order.index(dep) > order.index(t.task_id):
             raise ValueError(f"Task '{t.task_id}' depends on '{dep}', which must be listed before it")
@@ -201,6 +210,15 @@ def run_shell(cmd: list[str] | str, cwd: Path, timeout: int, shell: bool = False
 
 def task_branch(task_id: str, run_tag: str) -> str:
     return f"overnight/{run_tag}-{task_id}"
+
+
+def latest_task_branch(task_id: str) -> str | None:
+    """Most recent run's branch for a task (run tags sort chronologically)."""
+    res = run_shell(["git", "for-each-ref", "--format=%(refname:short)", "refs/heads/overnight/"],
+                    cwd=REPO_DIR, timeout=30)
+    pat = re.compile(rf"^overnight/\d{{8}}-\d{{4}}-{re.escape(task_id)}$")
+    names = sorted(b for b in res.stdout.split() if pat.match(b))
+    return names[-1] if names else None
 
 
 def ensure_worktree(task_id: str, run_tag: str, base: str | None = None) -> tuple[Path, str]:
@@ -265,6 +283,41 @@ def parse_verdict(review_text: str) -> str:
     return "CHANGES_REQUESTED"
 
 
+def parse_reset_time(text: str, now: dt.datetime | None = None) -> dt.datetime | None:
+    """Read a quota reset time from a CLI message, e.g. 'resets 10:40pm (Asia/Singapore)'
+    or 'try again in 15 minutes'. Returns an aware datetime, or None if no time is stated."""
+    now = now or dt.datetime.fromtimestamp(time.time()).astimezone()
+    m = re.search(r"(?:try again|retry)\s+in\s+(\d+)\s*(second|sec|minute|min|hour|hr)", text, re.IGNORECASE)
+    if m:
+        unit = m.group(2).lower()
+        secs = int(m.group(1)) * (3600 if unit.startswith("h") else 60 if unit.startswith("m") else 1)
+        return now + dt.timedelta(seconds=secs)
+    m = re.search(r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)?(?:\s*\(([A-Za-z_]+/[A-Za-z_]+)\))?",
+                  text, re.IGNORECASE)
+    if not m or (m.group(2) is None and m.group(3) is None):
+        return None
+    hour, minute = int(m.group(1)), int(m.group(2) or 0)
+    ampm = (m.group(3) or "").lower()
+    if ampm == "pm" and hour < 12:
+        hour += 12
+    elif ampm == "am" and hour == 12:
+        hour = 0
+    if hour > 23 or minute > 59:
+        return None
+    tz = now.tzinfo
+    if m.group(4):
+        try:
+            from zoneinfo import ZoneInfo
+            tz = ZoneInfo(m.group(4))
+        except Exception:
+            pass
+    local_now = now.astimezone(tz)
+    reset = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if reset <= local_now:
+        reset += dt.timedelta(days=1)
+    return reset
+
+
 class ModelRouter:
     def __init__(self, config: dict[str, Any], log_file: Path) -> None:
         self.config = config
@@ -273,7 +326,13 @@ class ModelRouter:
         self.chains = config.get("chains", {})
         self.rate_patterns = [p.lower() for p in self.defaults.get("rate_limit_patterns", [])]
         self.rate_exit_codes = set(self.defaults.get("rate_limit_exit_codes", [75, 429]))
-        self.exhausted_pools: dict[str, str] = {}
+        self.transient_patterns = [p.lower() for p in self.defaults.get("transient_error_patterns", [])]
+        self.transient_retries = int(self.defaults.get("transient_retries", 2))
+        self.transient_retry_sec = int(self.defaults.get("transient_retry_sec", 120))
+        self.cooldown_sec = int(self.defaults.get("rate_limit_cooldown_min", 30)) * 60
+        # pool -> (epoch when it may be tried again, reason). Pools come back after their reset time.
+        self.exhausted_pools: dict[str, tuple[float, str]] = {}
+        self.deadline: float | None = None  # epoch; never wait past it (set from the run's max budget)
         self.log_file = log_file
 
     def log(self, msg: str) -> None:
@@ -290,7 +349,38 @@ class ModelRouter:
         low = text.lower()
         return any(pat in low for pat in self.rate_patterns)
 
+    def _is_transient(self, text: str) -> bool:
+        low = text.lower()
+        return any(pat in low for pat in self.transient_patterns)
+
+    def _sleep_until(self, until: float, why: str) -> None:
+        self.log(f"  .. waiting {fmt_min((until - time.time()) / 60)} (until "
+                 f"{dt.datetime.fromtimestamp(until).strftime('%H:%M')}): {why}")
+        time.sleep(max(0.0, until - time.time()))
+
+    def _call_model(self, spec: dict[str, Any], model_name: str, prompt: str, cwd: Path,
+                    allow_tools: bool, timeout: int) -> str:
+        """One model, with a few spaced retries for transient failures (auth blips, network)."""
+        for attempt in range(self.transient_retries + 1):
+            try:
+                if spec["type"] == "cli":
+                    return self._run_cli(spec, prompt, cwd, timeout)
+                if spec["type"] == "openai_api":
+                    return self._run_openai_api(spec, prompt, cwd, timeout, allow_tools=allow_tools)
+                raise ModelExecutionError(f"Unknown model type: {spec['type']}")
+            except ModelExecutionError as exc:
+                retry_at = time.time() + self.transient_retry_sec
+                if (attempt == self.transient_retries or not self._is_transient(str(exc))
+                        or (self.deadline is not None and retry_at > self.deadline)):
+                    raise
+                self.log(f"  !! {model_name} transient failure ({attempt + 1}/{self.transient_retries}): "
+                         f"{str(exc)[-200:]}")
+                self._sleep_until(retry_at, f"retry {model_name}")
+        raise AssertionError("unreachable")
+
     def invoke(self, role: str, prompt: str, cwd: Path, allow_tools: bool) -> StepResult:
+        """Try the chain in order (fallback first). If every model failed and some of them only
+        hit a quota, wait for the earliest reset (within the run deadline) and try the chain again."""
         chain = self.chains.get(role, [])
         if not chain:
             raise RuntimeError(f"No model chain configured for role '{role}'")
@@ -298,43 +388,51 @@ class ModelRouter:
         fallback_notes: list[str] = []
         timeout = int(self.defaults.get("step_timeout_sec", 600))
 
-        for model_name in chain:
-            spec = self.models.get(model_name)
-            if not spec:
-                fallback_notes.append(f"{model_name}: missing in models.json")
+        while True:
+            for model_name in chain:
+                spec = self.models.get(model_name)
+                if not spec:
+                    fallback_notes.append(f"{model_name}: missing in models.json")
+                    continue
+                if spec.get("enabled", True) is False:
+                    fallback_notes.append(f"{model_name}: disabled")
+                    continue
+
+                pool = spec["pool"]
+                if pool in self.exhausted_pools:
+                    retry_at, reason = self.exhausted_pools[pool]
+                    if time.time() < retry_at:
+                        self.log(f"  skip {model_name} (pool '{pool}' exhausted until "
+                                 f"{dt.datetime.fromtimestamp(retry_at).strftime('%H:%M')}: {reason})")
+                        continue
+                    del self.exhausted_pools[pool]
+                    self.log(f"  pool '{pool}' past its reset time; trying again")
+
+                self.log(f"  -> [{role}] trying {model_name} (pool={pool})")
+                try:
+                    out = self._call_model(spec, model_name, prompt, cwd, allow_tools, timeout)
+                    self.log(f"  <- [{role}] succeeded with {model_name}")
+                    return StepResult(output=out, model_name=model_name, pool=pool, fallback_notes=fallback_notes)
+                except RateLimitError as exc:
+                    reason = str(exc)[:160]
+                    reset = parse_reset_time(str(exc))
+                    retry_at = reset.timestamp() + 60 if reset else time.time() + self.cooldown_sec
+                    self.exhausted_pools[pool] = (retry_at, reason)
+                    note = (f"{model_name} hit rate limit (pool '{pool}' paused until "
+                            f"{dt.datetime.fromtimestamp(retry_at).strftime('%H:%M')})")
+                    fallback_notes.append(note)
+                    self.log(f"  !! {note}: {reason}")
+                except ModelExecutionError as exc:
+                    fallback_notes.append(f"{model_name} failed: {str(exc)[-300:]}")
+                    self.log(f"  !! {model_name} failed: {exc}")
+
+            # Whole chain failed. Waiting only helps for pools that are paused on a quota.
+            pools = {self.models[m]["pool"] for m in chain if m in self.models}
+            waits = [self.exhausted_pools[p][0] for p in pools if p in self.exhausted_pools]
+            if waits and (self.deadline is None or min(waits) < self.deadline):
+                self._sleep_until(min(waits), f"all '{role}' models unavailable; waiting for a quota reset")
                 continue
-            if spec.get("enabled", True) is False:
-                fallback_notes.append(f"{model_name}: disabled")
-                continue
-
-            pool = spec["pool"]
-            if pool in self.exhausted_pools:
-                self.log(f"  skip {model_name} (pool '{pool}' already exhausted: {self.exhausted_pools[pool]})")
-                continue
-
-            self.log(f"  -> [{role}] trying {model_name} (pool={pool})")
-            try:
-                if spec["type"] == "cli":
-                    out = self._run_cli(spec, prompt, cwd, timeout)
-                elif spec["type"] == "openai_api":
-                    out = self._run_openai_api(spec, prompt, cwd, timeout, allow_tools=allow_tools)
-                else:
-                    raise ModelExecutionError(f"Unknown model type: {spec['type']}")
-
-                self.log(f"  <- [{role}] succeeded with {model_name}")
-                return StepResult(output=out, model_name=model_name, pool=pool, fallback_notes=fallback_notes)
-
-            except RateLimitError as exc:
-                reason = str(exc)[:160]
-                self.exhausted_pools[pool] = reason
-                note = f"{model_name} hit rate limit (pool '{pool}' marked exhausted)"
-                fallback_notes.append(note)
-                self.log(f"  !! {note}: {reason}")
-            except ModelExecutionError as exc:
-                fallback_notes.append(f"{model_name} failed: {str(exc)[-300:]}")
-                self.log(f"  !! {model_name} failed: {exc}")
-
-        raise RuntimeError(f"All models exhausted/failed for role '{role}': {'; '.join(fallback_notes)}")
+            raise RuntimeError(f"All models exhausted/failed for role '{role}': {'; '.join(fallback_notes)}")
 
     def _run_cli(self, spec: dict[str, Any], prompt: str, cwd: Path, timeout: int) -> str:
         raw_cmd = spec["cmd"]
@@ -664,7 +762,7 @@ def run_task(
     fallbacks: list[str] = []
 
     router.log(f"\n========== TASK {task.task_id}: {task.title} ==========")
-    base = task_branch(task.depends_on, run_tag) if task.depends_on else None
+    base = task_branch(task.depends_on, run_tag) if task.depends_on else task.base_branch
     wt_path, branch = ensure_worktree(task.task_id, run_tag, base)
     router.log(f"Created worktree: {wt_path} (branch: {branch}, base: {base or 'HEAD'})")
 
@@ -812,7 +910,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Overnight autonomous coding pipeline")
     parser.add_argument("--doctor", action="store_true", help="Check CLIs, env vars, and chains without running")
     parser.add_argument("--dry-run", action="store_true", help="Parse TASKS.md and show execution plan only")
-    parser.add_argument("--task", help="Run only a single task_id from TASKS.md")
+    parser.add_argument("--task", action="append",
+                        help="Run only these task ids (repeatable): a manual rerun, exempt from the 4h minimum")
     args = parser.parse_args()
 
     load_dotenv(ENV_PATH)
@@ -830,10 +929,16 @@ def main() -> int:
         print(f"ERROR: {exc}")
         return 2
     if args.task:
-        tasks = [t for t in tasks if t.task_id == args.task]
-        if tasks and tasks[0].depends_on:
-            print(f"ERROR: '{args.task}' depends on pending task '{tasks[0].depends_on}'; run the full queue instead.")
+        unknown = set(args.task) - {t.task_id for t in tasks}
+        if unknown:
+            print(f"ERROR: not pending [ ] tasks: {', '.join(sorted(unknown))}")
             return 2
+        tasks = [t for t in tasks if t.task_id in args.task]
+        for t in tasks:
+            if t.depends_on and t.depends_on not in args.task:
+                print(f"ERROR: '{t.task_id}' depends on pending task '{t.depends_on}'; add --task {t.depends_on} "
+                      f"or mark it [r] if it already finished.")
+                return 2
 
     if not tasks:
         print(f"No unchecked [ ] tasks found in {TASKS_PATH}.")
@@ -844,7 +949,7 @@ def main() -> int:
         for t in tasks:
             gates = t.gate_commands or config.get("defaults", {}).get("gate_commands", [])
             est = fmt_min(t.estimate_min) if t.estimate_min is not None else "NO ESTIMATE"
-            dep = f" (after {t.depends_on})" if t.depends_on else ""
+            dep = f" (after {t.depends_on})" if t.depends_on else (f" (from {t.base_branch})" if t.base_branch else "")
             print(f"  - {t.task_id}{dep}: {t.title} [{est}] (gates: {gates or 'none'})")
         print()
         budget_errors = check_budget(tasks, min_budget, max_budget) if not args.task else []
@@ -853,7 +958,7 @@ def main() -> int:
             print(f"  {role:10s}: {' -> '.join(chain)}")
         return 1 if budget_errors else 0
 
-    # A single --task run is a manual retry, so the minimum-length rule does not apply to it.
+    # A --task run is a manual retry, so the minimum-length rule does not apply to it.
     if not args.task and check_budget(tasks, min_budget, max_budget):
         print("Refusing to start: fix TASKS.md (see errors above), then re-run --dry-run.")
         return 1
@@ -865,6 +970,7 @@ def main() -> int:
     default_gates = config.get("defaults", {}).get("gate_commands", [])
 
     run_start = time.time()
+    router.deadline = run_start + max_budget * 60
     append_report(
         f"---\n### Run `{run_tag}` ({len(tasks)} tasks, max {fmt_min(max_budget)})\n"
     )

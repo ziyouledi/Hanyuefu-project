@@ -24,7 +24,23 @@
     "rate_limit_exit_codes": [
       75,
       429
-    ]
+    ],
+    "rate_limit_cooldown_min": 30,
+    "transient_error_patterns": [
+      "authentication required",
+      "connection reset",
+      "connection refused",
+      "network error",
+      "econnreset",
+      "etimedout",
+      "service unavailable",
+      "bad gateway",
+      "overloaded",
+      "internal server error",
+      "temporarily unavailable"
+    ],
+    "transient_retries": 2,
+    "transient_retry_sec": 120
   },
   "pools": {
     "claude_sub": {
