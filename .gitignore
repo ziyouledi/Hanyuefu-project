@@ -8,3 +8,8 @@
 
 # Generated audio and spike outputs
 outputs/
+
+# Python envs and caches
+.venv/
+__pycache__/
+.pytest_cache/
