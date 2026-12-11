@@ -1,5 +1,7 @@
 # Han Yuefu / Ancient Poetry-to-Music-Video — Project Context
 
+> **2026-12-11 update:** Product positioning is now **evidence-based layered reconstruction** — see `docs/PRD.md`, which supersedes this file's "historically informed creative generation" default and its prompt-only Phase 1 approach. The rest of this file remains background.
+
 **Status:** Planning; no experiments completed yet.  
 **Purpose:** Persistent context for a coding/research agent. Read this before planning implementation.  
 **Last updated:** 2026-12-06.

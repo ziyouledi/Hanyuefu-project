@@ -5,3 +5,6 @@
 .overnight/runs/
 .overnight/worktrees/
 .overnight/MORNING_REPORT.md
+
+# Generated audio and spike outputs
+outputs/
